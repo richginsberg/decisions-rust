@@ -192,4 +192,4 @@ matmuls 37%, FP8 matmuls 22%, both near the GPU's peak; the delta rule 15%; atte
 
 Since then (2026-11): protocol version 4 for pplx-decider v1.3, the `locate` question type with its adapter, and
 the batch-invariant mode. Their CPU sides are checked against the v1.3 reference code; none of the three has run
-on a GPU yet, so each has a startup check that logs its result.
+on a GPU yet. Locate and batch invariance each run a check at startup and log its result.
