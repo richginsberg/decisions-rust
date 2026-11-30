@@ -71,6 +71,23 @@ runs its state Q times, so many-question requests over long states cost more tha
 implemented from v1.3: the `isolated` layout for decision questions. Switch checkpoints with `DECISION_MODEL_ID`
 and `DECISION_MODEL_REVISION`; the tuned-algorithm cache is per checkpoint directory.
 
+## Batch invariance
+
+By default a request's probabilities can depend on the other requests in flight. The batcher packs waiting
+sequences into one pass, the pass's row count selects each matmul's cuBLASLt algorithm (tuned per row bucket), and
+different algorithms sum in different orders. That is noise in the last bits, but every layer re-quantizes its
+activations to 4 bits, so it can flip a rounding step and grow: most decisions move by about 0.01, a few
+sensitive ones by 0.1 or more. Sent alone, a request always lands in the same bucket and repeats exactly.
+Everything else in a pass is computed per sequence and does not see its neighbors.
+
+`DECISION_BATCH_INVARIANT=1` pins one algorithm per layer shape for every pass size (the heuristic's choice at
+1024 rows) and turns off per-bucket tuning, which costs the few percent tuning gained. Whether that makes results
+identical is checked at startup on the GPU itself: one sequence runs alone and inside seven other packings (before
+and after other sequences, in several buckets) and its probabilities are compared bit for bit. If they are not
+identical, the server logs it and serves one sequence per pass instead, which is invariant by construction but
+batches nothing. Without the setting the same check runs and logs how far results move, so the startup log
+always says which behavior a Pod has. `DECISION_MAX_BATCH_ROWS=1` forces the one-sequence behavior directly.
+
 ## Locate questions
 
 A version 4 checkpoint with a `locate-span/` folder (pplx-decider v1.3) also answers `"locate"` questions:
@@ -146,6 +163,8 @@ buckets warmed at load (to 4096 tokens), instead of some 700 kernel launches; 0 
 loads, for cold volumes; 0 disables.
 `DECISION_TUNING_CACHE` (`<checkpoint>/.decision-tuning`): where the tuned cuBLASLt algorithms are kept between
 runs, per GPU and cuBLASLt version, so only the first start on a volume pays the tuning; empty disables.
+`DECISION_BATCH_INVARIANT` (0): with 1, a sequence's result does not depend on what else shares its forward pass
+(see "Batch invariance" below).
 `DECISION_LOCATE` (1): load the checkpoint's `locate-span/` adapter and answer `locate` questions; 0 leaves it out.
 `DECISION_PROFILE` (0): with 1, every pass stage is timed (a stream sync after each) and reported in the
 `server-timing` response header and the log; for profiling only, since the syncs slow passes down.

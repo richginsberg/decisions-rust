@@ -85,7 +85,16 @@ pub struct Lt {
     tuned: Mutex<HashMap<String, [u64; 8]>>,
     tuned_dirty: AtomicBool,
     tuning_file: Option<PathBuf>,
+    /// DECISION_BATCH_INVARIANT=1: one algorithm per layer shape whatever the pass's row count, so a sequence's
+    /// result does not depend on what shares its pass. `pins` holds each shape's algorithm (the heuristic's choice
+    /// at `PIN_ROWS` rows); `unpinned` counts the row counts for which cuBLASLt refused it.
+    invariant: bool,
+    pins: Mutex<HashMap<String, [u64; 8]>>,
+    unpinned: std::sync::atomic::AtomicUsize,
 }
+
+/// The row count at which a shape's pinned algorithm is chosen: mid-range, so it suits short and long passes.
+const PIN_ROWS: usize = 1024;
 
 /// The shape of a matmul as a cache key: types, dimensions, whether block-scaled and whether biased (the
 /// pointers themselves differ between runs).
@@ -215,6 +224,9 @@ impl Lt {
             }
             None => None,
         };
+        // Batch invariance replaces per-row-count tuning: nothing tuned is loaded, timed or saved.
+        let invariant = std::env::var("DECISION_BATCH_INVARIANT").is_ok_and(|v| v == "1");
+        let tuning_file = if invariant { None } else { tuning_file };
         let mut tuned = HashMap::new();
         if let Some(file) = &tuning_file
             && let Ok(text) = std::fs::read_to_string(file)
@@ -232,7 +244,7 @@ impl Lt {
             let (ptr, _record) = workspace.device_ptr(&stream);
             ptr as *mut c_void
         };
-        let autotune = std::env::var("DECISION_AUTOTUNE").map_or(true, |v| v != "0");
+        let autotune = !invariant && std::env::var("DECISION_AUTOTUNE").map_or(true, |v| v != "0");
         Ok(Self {
             handle,
             _workspace: workspace,
@@ -244,7 +256,20 @@ impl Lt {
             tuned: Mutex::new(tuned),
             tuned_dirty: AtomicBool::new(false),
             tuning_file,
+            invariant,
+            pins: Mutex::new(HashMap::new()),
+            unpinned: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Whether one algorithm per shape is pinned across row counts (DECISION_BATCH_INVARIANT=1).
+    pub fn invariant(&self) -> bool {
+        self.invariant
+    }
+
+    /// How many (shape, row count) plans could not use their shape's pinned algorithm.
+    pub fn unpinned(&self) -> usize {
+        self.unpinned.load(Ordering::Relaxed)
     }
 
     /// Write the tuned algorithms to the volume if this run timed any.
@@ -433,6 +458,38 @@ impl Lt {
                 return Err(CudaError::Blas(format!("no cuBLASLt algorithm for {m}x{n}x{k} {:?}", a.1)));
             };
             let mut algo = first;
+            if self.invariant {
+                // The shape without its row count: every pass size runs the same kernel configuration.
+                let family = format!("{}:{}:{n}x{k}:{}{}:{d_ld}:{}", a.1 as i32, out.1 as i32, scales.is_some() as u8, bias.is_some() as u8, (beta != 0.0) as u8);
+                let known = self.pins.lock().get(&family).copied();
+                let pinned = match known {
+                    Some(data) => data,
+                    None => {
+                        let b_ref = Layout(lt::create_matrix_layout(b.1, k as u64, PIN_ROWS as u64, b.2).map_err(|e| blas(e, "B layout"))?);
+                        let d_ref = Layout(lt::create_matrix_layout(out.1, n as u64, PIN_ROWS as u64, d_ld as i64).map_err(|e| blas(e, "D layout"))?);
+                        let mut result = std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::uninit();
+                        let mut found = 0i32;
+                        let status = sys::cublasLtMatmulAlgoGetHeuristic(self.handle, desc.0, a_layout.0, b_ref.0, d_ref.0, d_ref.0, pref.0, 1, result.as_mut_ptr(), &mut found);
+                        let data = if status == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && found > 0 && result.assume_init().state == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                            result.assume_init().algo.data
+                        } else {
+                            first.data
+                        };
+                        self.pins.lock().insert(family.clone(), data);
+                        data
+                    }
+                };
+                let candidate = sys::cublasLtMatmulAlgo_t { data: pinned };
+                let mut result = std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::uninit();
+                let status = sys::cublasLtMatmulAlgoCheck(self.handle, desc.0, a_layout.0, b_layout.0, d_layout.0, d_layout.0, &candidate, result.as_mut_ptr());
+                if status == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && result.assume_init().state == sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                    algo = candidate;
+                } else {
+                    self.unpinned.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!("cuBLASLt refuses the pinned algorithm of {family} at {m} rows; that row count uses another");
+                }
+                return Ok(Plan { desc, a: a_layout, b: b_layout, d: d_layout, algo });
+            }
             let key = shape_key(a.1 as i32, out.1 as i32, m, n, k, scales.is_some(), bias.is_some());
             // A saved choice, if cuBLASLt still accepts it for this configuration.
             let saved = self.tuned.lock().get(&key).copied();

@@ -542,6 +542,45 @@ impl GpuModel {
         // The tokenizer builds its pre-tokenizer regexes on first use; one encode pays that before serving.
         let _ = encoder.count_tokens(&"The dashboard shows 'No data' after the update; the raw table has rows. ".repeat(40));
         tracing::info!("{passes} warm-up passes in {:.0} ms", warm_started.elapsed().as_secs_f64() * 1000.0);
+        // Does a sequence's result depend on what shares its pass? Measured here on this GPU, and enforced when
+        // DECISION_BATCH_INVARIANT=1: if the pinned algorithms do not make results identical, passes fall back to
+        // one sequence each, which is invariant by construction (a sequence then always runs at its own size).
+        let mut budget = budget;
+        match Self::batch_dependence(&mut engine, &checkpoint, &encoder, max_tokens, budget.max_rows) {
+            Ok(Some((packings, differing, largest))) => {
+                let (invariant, unpinned) = (engine.lt.invariant(), engine.lt.unpinned());
+                if differing == 0 && invariant && unpinned == 0 {
+                    tracing::info!("Batch invariance verified: a sequence alone and in {packings} other packings gave bit-identical results");
+                } else if invariant {
+                    budget.max_rows = 1;
+                    tracing::error!(
+                        "Batch invariance NOT achieved by pinning ({differing} of {packings} packings differ, by up to {largest:.4}; {unpinned} plans unpinned): \
+                         serving one sequence per pass instead, which is invariant but batches nothing"
+                    );
+                } else if differing == 0 {
+                    tracing::info!("A sequence alone and in {packings} other packings gave bit-identical results");
+                } else {
+                    tracing::info!(
+                        "Results depend on what shares a pass: {differing} of {packings} packings moved a probability, by up to {largest:.4}. \
+                         DECISION_BATCH_INVARIANT=1 pins the matmul algorithms so they do not"
+                    );
+                }
+            }
+            Ok(None) => {
+                if engine.lt.invariant() && budget.max_rows > 1 {
+                    budget.max_rows = 1;
+                    tracing::warn!("Batch invariance could not be checked with this batch budget: serving one sequence per pass");
+                }
+            }
+            Err(error) => {
+                tracing::error!("The batch invariance check failed to run: {error}");
+                if engine.lt.invariant() {
+                    budget.max_rows = 1;
+                }
+            }
+        }
+        engine.last_profile = None;
+
         // The adapter loads last and never stops the server: without it, locate questions are refused.
         let mut locate_encoder = None;
         if want_locate {
@@ -559,6 +598,56 @@ impl GpuModel {
             }
         }
         Ok(Self { checkpoint, low_memory, encoder, budget, max_length, engine: Mutex::new(engine), last_profile: Mutex::new(None), locate_encoder })
+    }
+
+    /// Run one sequence alone, then inside packs of other sequences (before and after it, in several row
+    /// buckets), and compare its probabilities bit for bit: (packings tried, packings that differ, largest
+    /// difference). `None` when the budget allows no pack of two sequences.
+    fn batch_dependence(engine: &mut Engine, checkpoint: &Checkpoint, encoder: &Encoder, max_tokens: usize, max_rows: usize) -> Result<Option<(usize, usize, f32)>, CudaError> {
+        use crate::protocol::{Question, Request};
+        use serde_json::{Value, json};
+        const TEXT: &str = "Hi team, the March invoice was charged twice on our card and the second charge has not been refunded. \
+                            We need this fixed before Friday or we will have to pause the account. Thanks, Dana. ";
+        let questions = vec![
+            ("urgent".to_string(), Question::Noul { criteria: None, instructions: Some(Value::String("Is this urgent?".into())) }),
+            (
+                "team".to_string(),
+                Question::Choice { criteria: json!({"billing": "payments and refunds", "support": "product problems", "sales": "plans and pricing"}).as_object().cloned().unwrap_or_default(), instructions: None },
+            ),
+        ];
+        let row = |repeats: usize| -> Result<Encoded, CudaError> {
+            let request = Request { state: Value::String(TEXT.repeat(repeats)), questions: questions.clone(), images: Vec::new() };
+            let mut rows = encoder.plan(&request, &[], None).map_err(|e| CudaError::Invalid(e.to_string()))?;
+            Ok(rows.remove(0))
+        };
+        let probe = row(2)?;
+        let fillers = [row(1)?, row(6)?, row(20)?, row(45)?];
+        let f = |i: usize| &fillers[i];
+        let packs: Vec<(Vec<&Encoded>, usize)> = vec![
+            (vec![&probe, f(0)], 0),
+            (vec![f(0), &probe], 1),
+            (vec![f(1), &probe, f(0)], 1),
+            (vec![&probe, f(2)], 0),
+            (vec![f(2), f(1), &probe], 2),
+            (vec![f(3), &probe], 1),
+            (vec![f(3), f(2), &probe, f(1)], 2),
+        ];
+        let alone = forward::run(engine, checkpoint, &[&probe])?.remove(0);
+        let (mut tried, mut differing, mut largest) = (0, 0, 0f32);
+        for (pack, at) in &packs {
+            if pack.len() > max_rows || pack.iter().map(|r| r.length()).sum::<usize>() > max_tokens {
+                continue;
+            }
+            let packed = forward::run(engine, checkpoint, pack)?.remove(*at);
+            tried += 1;
+            let difference = alone.iter().flatten().zip(packed.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let identical = alone.iter().flatten().zip(packed.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits());
+            if !identical {
+                differing += 1;
+                largest = largest.max(difference);
+            }
+        }
+        Ok((tried > 0).then_some((tried, differing, largest)))
     }
 
     /// Load `locate-span/`, build its encoder, and run one small locate pass so a broken adapter or kernel shows
