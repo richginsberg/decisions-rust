@@ -235,3 +235,93 @@ async fn locate_refusals() {
     let (status, _, _) = call(&plain, "POST", "/v1/decisions", Some(KEY), Some(decision())).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+// ------------------------------------------------------------------------------------------- metrics
+
+async fn scrape(app: &axum::Router, key: Option<&str>) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut request = Request::builder().method("GET").uri("/metrics");
+    if let Some(key) = key {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+/// The value of the one sample whose line starts with `series` (name and labels, exactly).
+fn sample(page: &str, series: &str) -> f64 {
+    let line = page.lines().find(|line| line.starts_with(series) && line[series.len()..].starts_with(' ')).unwrap_or_else(|| panic!("no sample {series}\n{page}"));
+    line.rsplit_once(' ').unwrap().1.parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_require_the_bearer_key() {
+    let app = app();
+    let (status, headers, body) = scrape(&app, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(headers["www-authenticate"], "Bearer");
+    assert!(!body.contains("vllm:"), "nothing is disclosed without the key");
+    let (status, _, _) = scrape(&app, Some("wrong")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // The key in a query string or another scheme is not a bearer token.
+    let request = Request::builder().method("GET").uri(format!("/metrics?key={KEY}")).header(header::AUTHORIZATION, format!("Basic {KEY}"));
+    let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, headers, body) = scrape(&app, Some(KEY)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "text/plain; version=0.0.4; charset=utf-8");
+    assert!(body.contains("# TYPE vllm:num_requests_running gauge"));
+    assert!(body.contains("# TYPE vllm:e2e_request_latency_seconds histogram"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_count_what_was_served() {
+    let app = app();
+    let model = "model_name=\"pplx-decider-v1.2\"";
+    let engine = format!("engine=\"0\",{model}");
+    let (_, _, before) = scrape(&app, Some(KEY)).await;
+    assert_eq!(sample(&before, &format!("vllm:request_success_total{{{engine},finished_reason=\"stop\"}}")), 0.0);
+
+    // One decision request (3 questions), one locate request (2 questions), one refused request.
+    let (status, _, decided) = call(&app, "POST", "/v1/decisions", Some(KEY), Some(decision())).await;
+    assert_eq!(status, StatusCode::OK);
+    let locate = json!({"state": "Zoë paid Acme Corp on March 3.", "questions": {"company": {"type": "locate"}, "date": {"type": "locate"}}});
+    let (status, _, located) = call(&app, "POST", "/v1/systemone", Some(KEY), Some(locate)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(&app, "POST", "/v1/decisions", Some(KEY), Some(json!({"state": "", "questions": {"q": {"type": "locate"}}}))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _, _) = call(&app, "POST", "/v1/decisions", None, Some(decision())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (_, _, page) = scrape(&app, Some(KEY)).await;
+    let tokens = decided["usage"]["input_tokens"].as_f64().unwrap() + located["usage"]["input_tokens"].as_f64().unwrap();
+    // Carried over from vLLM.
+    assert_eq!(sample(&page, &format!("vllm:request_success_total{{{engine},finished_reason=\"stop\"}}")), 2.0);
+    assert_eq!(sample(&page, &format!("vllm:prompt_tokens_total{{{engine}}}")), tokens);
+    assert_eq!(sample(&page, &format!("vllm:request_prompt_tokens_sum{{{engine}}}")), tokens);
+    assert_eq!(sample(&page, &format!("vllm:request_prompt_tokens_count{{{engine}}}")), 2.0);
+    assert_eq!(sample(&page, &format!("vllm:e2e_request_latency_seconds_count{{{engine}}}")), 2.0);
+    assert_eq!(sample(&page, &format!("vllm:request_queue_time_seconds_count{{{engine}}}")), 2.0);
+    assert_eq!(sample(&page, &format!("vllm:request_inference_time_seconds_count{{{engine}}}")), 2.0);
+    assert_eq!(sample(&page, &format!("vllm:num_requests_running{{{engine}}}")), 0.0);
+    assert_eq!(sample(&page, &format!("vllm:num_requests_waiting{{{engine}}}")), 0.0);
+    // HTTP, by handler, method and status class.
+    assert_eq!(sample(&page, "http_requests_total{handler=\"/v1/decisions\",method=\"POST\",status=\"2xx\"}"), 1.0);
+    assert_eq!(sample(&page, "http_requests_total{handler=\"/v1/decisions\",method=\"POST\",status=\"4xx\"}"), 2.0);
+    assert_eq!(sample(&page, "http_requests_total{handler=\"/v1/systemone\",method=\"POST\",status=\"2xx\"}"), 1.0);
+    assert_eq!(sample(&page, "http_requests_total{handler=\"/metrics\",method=\"GET\",status=\"2xx\"}"), 1.0);
+    // This server's own.
+    assert_eq!(sample(&page, &format!("decision:questions_total{{{model},type=\"choice\"}}")), 1.0);
+    assert_eq!(sample(&page, &format!("decision:questions_total{{{model},type=\"locate\"}}")), 2.0);
+    assert_eq!(sample(&page, &format!("decision:passes_total{{{model},kind=\"decision\"}}")), 1.0);
+    assert_eq!(sample(&page, &format!("decision:passes_total{{{model},kind=\"locate\"}}")), 1.0);
+    assert_eq!(sample(&page, &format!("decision:sequences_total{{{model},kind=\"locate\"}}")), 1.0);
+    assert_eq!(sample(&page, &format!("decision:locate_spans_total{{{model}}}")), 2.0);
+    assert_eq!(sample(&page, &format!("decision:request_failures_total{{{model},status=\"422\"}}")), 1.0);
+    assert_eq!(sample(&page, &format!("decision:request_failures_total{{{model},status=\"401\"}}")), 1.0);
+    assert_eq!(sample(&page, &format!("decision:queued_tokens{{{model}}}")), 0.0);
+    assert!(page.contains("decision:info{model_name=\"pplx-decider-v1.2\",version=\""));
+    assert!(page.contains("protocol_version=\"3\",locate=\"true\",max_batch_tokens=\"4000\",max_batch_rows=\"8\""));
+}

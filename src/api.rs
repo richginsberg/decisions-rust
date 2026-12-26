@@ -1,6 +1,6 @@
 //! The HTTP layer: autojev's contract, as decider_api.py keeps it.
 //!
-//! Routes: `GET /health` (open), `GET /v1/models`, `POST /v1/systemone`, `POST /v1/decisions` (an alias). Bearer
+//! Routes: `GET /health` (open), `GET /metrics`, `GET /v1/models`, `POST /v1/systemone`, `POST /v1/decisions` (an alias). Bearer
 //! auth with `AUTOJEV_API_KEY`. Errors: 401 (key), 413 (too long, or out of GPU memory), 422 (invalid request),
 //! 503 (loading), 529 with `Retry-After` (queue full).
 
@@ -196,13 +196,39 @@ fn authenticate(service: &Service, headers: &HeaderMap) -> Result<(), ApiError> 
 
 async fn index(State(service): State<AppState>) -> Json<Value> {
     Json(json!({"service": "decisions", "model": service.name,
-                "routes": ["GET /health", "GET /v1/models", "POST /v1/systemone", "POST /v1/decisions"]}))
+                "routes": ["GET /health", "GET /metrics", "GET /v1/models", "POST /v1/systemone", "POST /v1/decisions"]}))
 }
 
 async fn health(State(service): State<AppState>) -> Json<Value> {
     Json(json!({"status": if service.model.is_some() { "ready" } else { "loading" }, "model": service.name,
                 "checkpoint": service.checkpoint, "authentication": service.api_key.is_some(),
                 "modalities": if service.low_memory { json!(["text"]) } else { json!(["text", "image"]) }}))
+}
+
+/// Prometheus metrics (text format 0.0.4), behind the same Bearer key as the decision routes: the page names
+/// the model and shows traffic volumes. See `crate::metrics` and the README for every line.
+async fn metrics(State(service): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    authenticate(&service, &headers)?;
+    let (Some(model), Some(batcher)) = (&service.model, &service.batcher) else {
+        return Err(ApiError::new(503, "The model is not ready."));
+    };
+    let budget = model.budget();
+    let live = crate::metrics::Live {
+        model_name: service.name.clone(),
+        queued_tokens: batcher.waiting_tokens(),
+        tokens_per_second: batcher.rate(),
+        info: vec![
+            ("version", env!("CARGO_PKG_VERSION").to_string()),
+            ("protocol_version", model.encoder().protocol.version().to_string()),
+            ("locate", model.locate().is_some().to_string()),
+            ("max_batch_tokens", budget.max_tokens.to_string()),
+            ("max_batch_rows", budget.max_rows.to_string()),
+            ("low_memory", service.low_memory.to_string()),
+        ],
+    };
+    let mut response = batcher.metrics.render(&live).into_response();
+    response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"));
+    Ok(response)
 }
 
 async fn models(State(service): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -271,6 +297,10 @@ async fn decide(State(service): State<AppState>, headers: HeaderMap, body: Bytes
     }
     estimate += locate_rows.iter().map(|row| row.length()).sum::<usize>();
     rows.extend(locate_rows);
+    let mut by_type: std::collections::BTreeMap<&'static str, u64> = std::collections::BTreeMap::new();
+    for (_, question) in &request.questions {
+        *by_type.entry(question.kind()).or_insert(0) += 1;
+    }
     let (questions, images, started) = (request.questions.len(), request.images.len(), Instant::now());
     let encode_ms = (started - encode_started).as_secs_f64() * 1000.0;
     match batcher.submit(request.questions, rows, estimate).await {
@@ -281,6 +311,16 @@ async fn decide(State(service): State<AppState>, headers: HeaderMap, body: Bytes
                 decision.input_tokens,
                 started.elapsed().as_secs_f64() * 1000.0
             );
+            let metrics = &batcher.metrics;
+            for (kind, count) in &by_type {
+                metrics.questions.add(kind, *count);
+            }
+            metrics.request_images.add(images as u64);
+            for (_, answer) in &decision.answers {
+                if let crate::protocol::Answer::Locate { spans } = answer {
+                    metrics.locate_spans.add(spans.len() as u64);
+                }
+            }
             let answers: serde_json::Map<String, Value> =
                 decision.answers.into_iter().map(|(key, answer)| (key, serde_json::to_value(answer).unwrap_or(Value::Null))).collect();
             let mut response = Json(json!({"model": service.name, "answers": answers,
@@ -305,13 +345,19 @@ fn limit_of(model: &dyn crate::model::Model) -> usize {
 }
 
 /// `x-request-id` and `server-timing` on every response, as decider_api.py's middleware adds them.
-async fn request_metadata(request: axum::extract::Request, next: middleware::Next) -> Response {
+async fn request_metadata(State(service): State<AppState>, request: axum::extract::Request, next: middleware::Next) -> Response {
     let started = Instant::now();
     let id = uuid::Uuid::new_v4().simple().to_string();
     let (method, path) = (request.method().clone(), request.uri().path().to_string());
     let mut response = next.run(request).await;
     let status = response.status().as_u16();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if let Some(batcher) = &service.batcher {
+        batcher.metrics.http(&path, method.as_str(), status, ms / 1000.0);
+        if status >= 400 && matches!(path.as_str(), "/v1/decisions" | "/v1/systemone") {
+            batcher.metrics.request_failures.inc(&status.to_string());
+        }
+    }
     if status >= 400 {
         tracing::warn!("{method} {path} -> {status} in {ms:.0} ms [{id}]");
     } else if path.starts_with("/v1/") && method == axum::http::Method::POST {
@@ -336,9 +382,10 @@ pub fn router(service: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/systemone", post(decide))
         .route("/v1/decisions", post(decide))
-        .layer(middleware::from_fn(request_metadata))
+        .layer(middleware::from_fn_with_state(service.clone(), request_metadata))
         .with_state(service)
 }

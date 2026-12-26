@@ -89,6 +89,12 @@ struct Job {
     /// The last pass that answered one of its rows (-1: none yet).
     served: i64,
     reply: Option<oneshot::Sender<Outcome>>,
+    /// When the request was admitted, and when its first sequence entered a forward pass (for the metrics'
+    /// queue and inference times; until then it counts as waiting, after as running).
+    submitted: Instant,
+    started: Option<Instant>,
+    /// The status it failed with, if it failed.
+    failure_status: Option<u16>,
 }
 
 impl Job {
@@ -113,6 +119,8 @@ pub struct Batcher {
     inner: Mutex<Inner>,
     wake: Condvar,
     pub max_queue_seconds: f64,
+    /// What `/metrics` reports; the request and GPU threads update it.
+    pub metrics: Arc<crate::metrics::Metrics>,
 }
 
 impl Batcher {
@@ -122,7 +130,13 @@ impl Batcher {
             inner: Mutex::new(Inner { arrivals: VecDeque::new(), waiting_tokens: 0, rate: None }),
             wake: Condvar::new(),
             max_queue_seconds,
+            metrics: Arc::new(crate::metrics::Metrics::new()),
         })
+    }
+
+    /// Tokens per second over recent forward passes (a moving average), once there has been one.
+    pub fn rate(&self) -> Option<f64> {
+        self.inner.lock().rate
     }
 
     /// Start the GPU thread.
@@ -149,6 +163,7 @@ impl Batcher {
                 let budget = self.model.budget().max_tokens;
                 let limit = inner.rate.map_or(4.0 * budget as f64, |rate| self.max_queue_seconds * rate);
                 if (inner.waiting_tokens + tokens) as f64 > limit {
+                    self.metrics.admission_rejections.inc("max_num_queued_tokens");
                     let wait = inner.rate.map_or(1.0, |rate| inner.waiting_tokens as f64 / rate);
                     return Outcome::Failed(Failure {
                         status: 529,
@@ -168,7 +183,11 @@ impl Batcher {
                 counted: true,
                 served: -1,
                 reply: Some(sender),
+                submitted: Instant::now(),
+                started: None,
+                failure_status: None,
             });
+            self.metrics.requests_waiting.add(1);
             inner.waiting_tokens += tokens;
         }
         self.wake.notify_one();
@@ -265,7 +284,14 @@ impl Worker {
         }
         self.passes += 1;
         for (job, _) in &chosen {
-            job.borrow_mut().served = self.passes;
+            let mut job = job.borrow_mut();
+            job.served = self.passes;
+            if job.started.is_none() && job.counted {
+                // Its first sequence is about to run: waiting -> running.
+                job.started = Some(Instant::now());
+                self.batcher.metrics.requests_waiting.add(-1);
+                self.batcher.metrics.requests_running.add(1);
+            }
         }
         chosen
     }
@@ -285,6 +311,23 @@ impl Worker {
                 _ => self.batcher.model.run_pass(&rows).map(|answers| answers.into_iter().map(RowResult::Probabilities).collect()),
             }
         };
+        {
+            // The pass itself, whatever becomes of its requests.
+            let metrics = &self.batcher.metrics;
+            let kind = if chosen[0].0.borrow().rows[chosen[0].1].locate.is_some() { "locate" } else { "decision" };
+            let tokens: usize = chosen.iter().map(|(job, index)| job.borrow().rows[*index].length()).sum();
+            match &outcome {
+                Ok(_) => {
+                    metrics.passes.inc(kind);
+                    metrics.sequences.add(kind, chosen.len() as u64);
+                    metrics.prompt_tokens.add(tokens as u64);
+                    metrics.pass_tokens.observe(kind, tokens as f64);
+                    metrics.pass_sequences.observe(kind, chosen.len() as f64);
+                    metrics.pass_duration.observe(kind, started.elapsed().as_secs_f64());
+                }
+                Err(_) => metrics.pass_failures.inc(kind),
+            }
+        }
         match outcome {
             Ok(results) => {
                 for (item, result) in chosen.iter().zip(results) {
@@ -403,6 +446,20 @@ impl Worker {
             let borrowed = job.borrow();
             self.batcher.model.run_pass(&[&borrowed.rows[*index]])
         };
+        {
+            let metrics = &self.batcher.metrics;
+            match &outcome {
+                Ok(_) => {
+                    let tokens = job.borrow().rows[*index].length();
+                    metrics.passes.inc("decision");
+                    metrics.sequences.inc("decision");
+                    metrics.prompt_tokens.add(tokens as u64);
+                    metrics.pass_tokens.observe("decision", tokens as f64);
+                    metrics.pass_sequences.observe("decision", 1.0);
+                }
+                Err(_) => metrics.pass_failures.inc("decision"),
+            }
+        }
         match outcome {
             Ok(mut results) => self.record(item, RowResult::Probabilities(results.remove(0))),
             Err(error) => {
@@ -418,6 +475,27 @@ impl Worker {
         if borrowed.counted {
             borrowed.counted = false;
             self.batcher.inner.lock().waiting_tokens -= borrowed.tokens;
+            // The request leaves the queue or the running set, and is counted by how it ended.
+            let metrics = &self.batcher.metrics;
+            match borrowed.started {
+                Some(_) => metrics.requests_running.add(-1),
+                None => metrics.requests_waiting.add(-1),
+            }
+            let now = Instant::now();
+            match borrowed.failure_status {
+                Some(status) if status >= 500 => metrics.request_success.inc("error"),
+                // Refused for what it asked (4xx): counted by status at the HTTP layer, not as a finished request.
+                Some(_) => {}
+                None if borrowed.remaining == 0 => {
+                    metrics.request_success.inc("stop");
+                    let started = borrowed.started.unwrap_or(borrowed.submitted);
+                    metrics.request_prompt_tokens.observe(borrowed.rows.iter().map(|row| row.length()).sum::<usize>() as f64);
+                    metrics.e2e_request_latency.observe((now - borrowed.submitted).as_secs_f64());
+                    metrics.request_queue_time.observe((started - borrowed.submitted).as_secs_f64());
+                    metrics.request_inference_time.observe((now - started).as_secs_f64());
+                }
+                None => metrics.request_success.inc("abort"),
+            }
         }
     }
 
@@ -427,6 +505,7 @@ impl Worker {
             return;
         }
         borrowed.failed = true;
+        borrowed.failure_status = Some(failure.status);
         if let Some(reply) = borrowed.reply.take() {
             let _ = reply.send(Outcome::Failed(failure));
         }
